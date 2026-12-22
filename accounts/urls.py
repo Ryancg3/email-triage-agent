@@ -15,6 +15,7 @@ urlpatterns = [
     path("logout/", auth_views.LogoutView.as_view(), name="logout"),
     path("settings/", views.save_settings, name="settings"),
     path("run/", views.run_now, name="run_now"),
+    path("catch-up/", views.catch_up, name="catch_up"),
     path("cleanup/", views.cleanup_now, name="cleanup_now"),
     path("labels/", views.labels_page, name="labels"),
     path("labels/add-missing/", views.add_missing_labels, name="add_missing_labels"),

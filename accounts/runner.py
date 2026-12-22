@@ -1,5 +1,7 @@
 """Runs the email agent for one web user."""
 
+from itertools import islice
+
 import anthropic
 from django.utils import timezone
 from google.auth.exceptions import RefreshError
@@ -15,6 +17,8 @@ from .models import GoogleConnection, ProcessedEmail, User, user_labels
 LOOKBACK = 100    # newest inbox ids to check for unprocessed emails
 MAX_PER_RUN = 10  # emails handed to Claude per run
 RUN_NOW_NEWEST = 5  # newest inbox emails "Run now" reprocesses, done or not
+CATCH_UP_MAX = 200  # newest inbox emails since the chosen date that a catch-up looks at
+CATCH_UP_DAYS = 30  # how far back a catch-up can start
 
 
 def context(user: User) -> run_context.RunContext:
@@ -33,18 +37,29 @@ def context(user: User) -> run_context.RunContext:
 
 def run_user(user: User, rerun_newest: int = 0) -> None:
     """Process the user's new emails, or with rerun_newest, their newest that
-    many inbox emails, even ones already processed or from before connecting."""
+    many inbox emails, even ones already processed or from before connecting.
+    While a catch-up is on (user.catch_up_since), process the next batch of
+    unprocessed inbox emails since then instead of only the new ones."""
     connection = user.google
     ctx = context(user)
+    catch_up_since = None if rerun_newest else user.catch_up_since
     try:
         with run_context.use(ctx):
-            _process_emails(user, connection, rerun_newest)
+            if catch_up_since:
+                if _catch_up(user, catch_up_since):
+                    _end_catch_up(user, catch_up_since)
+            else:
+                _process_emails(user, connection, rerun_newest)
         connection.last_error = ""
     except RefreshError:
         connection.status = GoogleConnection.Status.RECONNECT_NEEDED
         connection.last_error = "Google access expired or was revoked. Reconnect Google."
     except Exception as e:
         connection.last_error = str(e)
+    if catch_up_since and connection.last_error:
+        # Stop rather than retry every few seconds; clicking again picks up where it left off.
+        _end_catch_up(user, catch_up_since)
+        connection.last_error = f"Catching up on missed emails stopped: {connection.last_error}"
     connection.last_run_at = timezone.now()
     # Only these fields: the push webhook writes others while the run is going.
     connection.save(update_fields=["status", "last_error", "last_run_at"])
@@ -54,7 +69,27 @@ def _label_names() -> list[str]:
     return [label["name"] for label in gmail.list_labels()]
 
 
-def _process_emails(user: User, connection: GoogleConnection, rerun_newest: int) -> None:
+def _end_catch_up(user: User, since) -> None:
+    # Only the catch-up this run worked on: a new click during the run starts another.
+    User.objects.filter(pk=user.pk, catch_up_since=since).update(catch_up_since=None)
+    user.catch_up_since = None
+
+
+def _catch_up(user: User, since) -> bool:
+    """Process the next MAX_PER_RUN unprocessed inbox emails received since `since`,
+    oldest first, ignoring the connected_at cutoff. True once none are left.
+    The usual rules make it safe for old mail: emails older than
+    actions.MAX_BLOCK_AGE get labels and drafts but no calendar block."""
+    _check_labels(user)
+    query = f"in:inbox after:{int(since.timestamp())}"
+    ids = list(islice(gmail.search_ids(query), CATCH_UP_MAX))
+    done = set(user.processed_emails.filter(message_id__in=ids).values_list("message_id", flat=True))
+    todo = [message_id for message_id in reversed(ids) if message_id not in done]  # oldest first
+    _process(user, todo[:MAX_PER_RUN])
+    return len(todo) <= MAX_PER_RUN
+
+
+def _check_labels(user: User) -> None:
     found = gmail.list_labels()
     if imported := label_sync.import_from_gmail(user, found):
         print(f"[labels] {user.email}: imported from Gmail: {', '.join(imported)}")
@@ -64,6 +99,9 @@ def _process_emails(user: User, connection: GoogleConnection, rerun_newest: int)
     for warning in labels.check(label_names):
         print(f"[labels] {user.email}: {warning}")
 
+
+def _process_emails(user: User, connection: GoogleConnection, rerun_newest: int) -> None:
+    _check_labels(user)
     if rerun_newest:
         ids = gmail.list_inbox_ids(rerun_newest)
         skipped = set(user.processed_emails.filter(
@@ -74,7 +112,10 @@ def _process_emails(user: User, connection: GoogleConnection, rerun_newest: int)
         ids = gmail.list_inbox_ids(LOOKBACK, after=connection.connected_at)
         done = set(user.processed_emails.filter(message_id__in=ids).values_list("message_id", flat=True))
         todo = [message_id for message_id in reversed(ids) if message_id not in done][:MAX_PER_RUN]
+    _process(user, todo)
 
+
+def _process(user: User, todo: list[str]) -> None:
     for message_id in todo:
         record = ProcessedEmail(user=user, message_id=message_id)
         try:

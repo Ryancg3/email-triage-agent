@@ -1,4 +1,4 @@
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 
 from django.conf import settings
 from django.contrib import messages
@@ -87,6 +87,7 @@ def _render_dashboard(request, form):
         "failed_count": failed.count(),
         "latest_failure": failed.first(),
         "cleanup": cleanup_runner.last_result(request.user) if connection else None,
+        "catch_up": _catch_up_dates(request.user, connection) if connection else None,
         "push_on": bool(
             push.enabled() and connection and connection.watch_expires_at
             and connection.watch_expires_at > timezone.now()
@@ -117,6 +118,47 @@ def run_now(request):
     request.user.save(update_fields=["run_requested_at"])
     messages.success(
         request, f"Run requested. It rechecks your {runner.RUN_NOW_NEWEST} newest emails within a few seconds."
+    )
+    return redirect("dashboard")
+
+
+def _catch_up_dates(user, connection) -> dict:
+    """The date picker's range and suggested start: where the longest pause in
+    processing began, which after downtime is when the agent stopped. Not the last
+    processed email: the first poll after an outage processes new mail before the
+    user looks, and starting too early costs nothing, as done emails are skipped."""
+    now = timezone.now()
+    today = now.date()
+    earliest = today - timedelta(days=runner.CATCH_UP_DAYS)
+    times = list(user.processed_emails.exclude(status=ProcessedEmail.Status.SKIPPED).filter(
+        processed_at__gte=datetime.combine(earliest, time.min, tzinfo=UTC)
+    ).order_by("processed_at").values_list("processed_at", flat=True)) + [now]
+    start = max(zip(times, times[1:]), key=lambda pair: pair[1] - pair[0])[0] if len(times) > 1 else connection.connected_at
+    return {"min": earliest, "max": today, "suggested": min(max(start.astimezone(UTC).date(), earliest), today)}
+
+
+@login_required
+@require_POST
+def catch_up(request):
+    """Process missed emails: every unprocessed inbox email since the chosen day."""
+    connection = GoogleConnection.objects.filter(user=request.user).first()
+    if not connection or connection.status != GoogleConnection.Status.CONNECTED:
+        messages.error(request, "Connect Google first.")
+        return redirect("dashboard")
+    dates = _catch_up_dates(request.user, connection)
+    try:
+        since = date.fromisoformat(request.POST.get("since", ""))
+    except ValueError:
+        messages.error(request, "Pick the day to catch up from.")
+        return redirect("dashboard")
+    if not dates["min"] <= since <= dates["max"]:
+        messages.error(request, f"Pick a day in the last {runner.CATCH_UP_DAYS} days.")
+        return redirect("dashboard")
+    request.user.catch_up_since = datetime.combine(since, time.min, tzinfo=UTC)
+    request.user.save(update_fields=["catch_up_since"])
+    messages.success(
+        request, f"Catching up on emails since {since:%b} {since.day}. It starts within a few seconds "
+        "and works through 10 emails at a time.",
     )
     return redirect("dashboard")
 

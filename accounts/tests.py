@@ -330,6 +330,136 @@ class RunnerTests(TestCase):
 
 
 
+@override_settings(GOOGLE_CLIENT_ID="id", GOOGLE_CLIENT_SECRET="secret")
+@mock.patch.object(runner.google_connect, "credentials", return_value=None)
+class CatchUpRunnerTests(TestCase):
+    """SHY-15: "Process missed emails since" works through the gap a batch per run."""
+
+    SINCE = datetime(2026, 12, 19, tzinfo=timezone.utc)
+
+    def setUp(self):
+        self.user = make_connected_user()
+        self.user.catch_up_since = self.SINCE
+        self.user.save()
+        self.inbox = [f"m{i}" for i in range(25, 0, -1)]  # newest first, all before connected_at
+        patcher = mock.patch.multiple(
+            runner.gmail,
+            list_labels=mock.Mock(return_value=[{"id": "Label_1", "name": "Work"}]),
+            list_inbox_ids=mock.Mock(return_value=[]),
+            search_ids=mock.Mock(side_effect=lambda query: iter(self.inbox)),
+            get_email=lambda message_id: {
+                "id": message_id, "thread_id": "t", "sender": "s", "to": "t", "cc": "", "subject": "s", "body": "b",
+            },
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.seen = []
+        result = SimpleNamespace(labels=[], urgency="not_urgent")
+        patcher = mock.patch.object(runner.pipeline, "run", lambda email, labels: self.seen.append(email.id) or result)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_once(self):
+        self.seen.clear()
+        runner.run_user(User.objects.select_related("google").get(pk=self.user.pk))
+        return list(self.seen)
+
+    def catching_up(self):
+        return User.objects.get(pk=self.user.pk).catch_up_since is not None
+
+    def test_works_through_the_gap_oldest_first_then_stops(self, _):
+        ProcessedEmail.objects.create(user=self.user, message_id="m2")  # already done: skipped
+        ProcessedEmail.objects.create(user=self.user, message_id="m4", status=ProcessedEmail.Status.SKIPPED)
+        self.assertEqual(self.run_once(), ["m1", "m3", "m5", "m6", "m7", "m8", "m9", "m10", "m11", "m12"])
+        runner.gmail.search_ids.assert_called_with(f"in:inbox after:{int(self.SINCE.timestamp())}")
+        self.assertTrue(self.catching_up())
+        self.assertEqual(len(self.run_once()), 10)
+        self.assertTrue(self.catching_up())
+        self.assertEqual(self.run_once(), ["m23", "m24", "m25"])
+        self.assertFalse(self.catching_up())
+        self.assertEqual(self.user.processed_emails.count(), 25)
+
+    def test_looks_at_no_more_than_the_cap(self, _):
+        with mock.patch.object(runner, "CATCH_UP_MAX", 5):
+            self.assertEqual(self.run_once(), ["m21", "m22", "m23", "m24", "m25"])
+        self.assertFalse(self.catching_up())
+
+    def test_an_error_stops_the_catch_up_instead_of_retrying_every_few_seconds(self, _):
+        runner.gmail.search_ids.side_effect = RuntimeError("quota")
+        self.run_once()
+        self.assertFalse(self.catching_up())
+        self.user.google.refresh_from_db()
+        self.assertEqual(self.user.google.last_error, "Catching up on missed emails stopped: quota")
+
+    def test_a_new_click_during_the_run_is_kept(self, _):
+        self.inbox = ["m1"]
+        later = self.SINCE + timedelta(days=1)
+        with mock.patch.object(runner.pipeline, "run", lambda email, labels: User.objects.update(catch_up_since=later)):
+            self.run_once()
+        self.assertEqual(User.objects.get(pk=self.user.pk).catch_up_since, later)
+
+    def test_run_now_still_reruns_the_newest(self, _):
+        runner.run_user(User.objects.select_related("google").get(pk=self.user.pk), rerun_newest=3)
+        runner.gmail.list_inbox_ids.assert_called_once_with(3)
+        runner.gmail.search_ids.assert_not_called()
+        self.assertTrue(self.catching_up())
+
+
+class CatchUpViewTests(TestCase):
+    def setUp(self):
+        self.user = make_connected_user()
+        self.client.force_login(self.user)
+        self.today = django_timezone.now().date()
+
+    def post(self, since):
+        response = self.client.post(reverse("catch_up"), {"since": since}, follow=True)
+        self.user.refresh_from_db()
+        return response
+
+    def test_sets_the_start_of_the_chosen_day(self):
+        day = self.today - timedelta(days=3)
+        response = self.post(day.isoformat())
+        self.assertEqual(self.user.catch_up_since, datetime.combine(day, time.min, tzinfo=timezone.utc))
+        self.assertContains(response, "Catching up on emails since")
+
+    def test_rejects_a_day_out_of_range_or_missing(self):
+        for since in [(self.today - timedelta(days=31)).isoformat(), (self.today + timedelta(days=1)).isoformat(), "", "nope"]:
+            self.post(since)
+            self.assertIsNone(self.user.catch_up_since)
+
+    def test_needs_a_working_connection(self):
+        GoogleConnection.objects.update(status=GoogleConnection.Status.RECONNECT_NEEDED)
+        self.assertContains(self.post(self.today.isoformat()), "Connect Google first.")
+        self.assertIsNone(self.user.catch_up_since)
+
+    def processed(self, message_id, ago):
+        email = ProcessedEmail.objects.create(user=self.user, message_id=message_id)
+        ProcessedEmail.objects.filter(pk=email.pk).update(processed_at=django_timezone.now() - ago)
+
+    def suggested(self):
+        response = self.client.get(reverse("dashboard"))
+        self.assertContains(response, "Process missed emails")
+        return response.content.decode().split('name="since" value="')[1][:10]
+
+    def test_dashboard_suggests_where_the_outage_began(self):
+        # Before the outage, an email every few hours; after it, the first poll already ran.
+        for i, hours in enumerate([80, 76, 72]):
+            self.processed(f"old{i}", timedelta(hours=hours))
+        self.processed("new", timedelta(minutes=1))
+        start = (django_timezone.now() - timedelta(hours=72)).date()
+        self.assertEqual(self.suggested(), start.isoformat())
+
+    def test_dashboard_suggests_when_connected_without_any_processed_email(self):
+        GoogleConnection.objects.update(connected_at=django_timezone.now() - timedelta(days=2))
+        self.assertEqual(self.suggested(), (django_timezone.now() - timedelta(days=2)).date().isoformat())
+
+    def test_dashboard_shows_a_catch_up_in_progress(self):
+        User.objects.update(catch_up_since=datetime(2026, 12, 19, tzinfo=timezone.utc))
+        response = self.client.get(reverse("dashboard"))
+        self.assertContains(response, "Catching up on emails since Dec 19.")
+        self.assertNotContains(response, 'name="since"')
+
+
 def formset_data(rows, initial=0):
     """POST data for the labels formset: rows of {field: value}, the first `initial` existing."""
     data = {
@@ -915,21 +1045,27 @@ class BlockTimeAgeTests(SimpleTestCase):
 
     def block(self, days_old):
         received = datetime.now(timezone.utc) - timedelta(days=days_old)
-        with mock.patch.object(actions.gmail, "received_at", return_value=received), \
+        with run_context.use(run_context.RunContext(None)), \
+                mock.patch.object(actions.gmail, "received_at", return_value=received), \
                 mock.patch.object(actions.gcal, "find_event_for_message", return_value=None), \
                 mock.patch.object(actions.gcal, "reply_slot", return_value=None) as reply_slot, \
                 mock.patch("builtins.print"):
             outcome = actions.block_time("m1", "Reply to Bob", 15, "notes", urgent=True)
         return outcome, reply_slot
 
-    def test_email_older_than_five_days_is_not_blocked(self):
-        outcome, reply_slot = self.block(days_old=6)
-        self.assertEqual(outcome, "not blocked: the email is 6 days old, older than 5 days")
+    def test_email_older_than_48_hours_is_not_blocked(self):
+        # A 3-day outage: catching up must not put stale reply time in the calendar (SHY-15).
+        outcome, reply_slot = self.block(days_old=3)
+        self.assertEqual(outcome, "not blocked: the email is 72 hours old, older than 48 hours")
         reply_slot.assert_not_called()
 
     def test_recent_email_still_looks_for_a_slot(self):
-        _, reply_slot = self.block(days_old=4)
+        _, reply_slot = self.block(days_old=1.9)
         reply_slot.assert_called_once_with(15, urgent=True)
+
+    def test_the_agent_loop_is_told_the_limit(self):
+        tool = next(t for t in actions.TOOLS if t.name == "block_time")
+        self.assertIn("48 hours", tool.description)
 
 
 PUSH_SETTINGS = {"GMAIL_PUBSUB_TOPIC": "projects/p/topics/gmail", "GMAIL_PUSH_TOKEN": "secret"}
@@ -1015,6 +1151,12 @@ class GmailPushSchedulerTests(TestCase):
         with self.settings(GMAIL_PUBSUB_TOPIC="", GMAIL_PUSH_TOKEN=""):
             self.watching()
             self.assertEqual(self.run_agents(poll=True), [("a@example.com", 0)])
+
+    def test_catch_up_runs_every_tick_even_while_the_agent_is_off(self):
+        self.watching()
+        User.objects.update(agent_enabled=False, catch_up_since=django_timezone.now())
+        self.assertEqual(self.run_agents(poll=False), [("a@example.com", 0)])
+        self.assertEqual(self.run_agents(poll=False), [("a@example.com", 0)])  # until the runner clears it
 
     def test_push_is_ignored_while_the_agent_is_off(self):
         User.objects.update(agent_enabled=False)
@@ -1637,7 +1779,7 @@ class AsIfNewTests(SimpleTestCase):
             return actions.block_time("m1", "Reply", 15, "notes")
 
     def test_live_refuses_old_emails(self):
-        self.assertIn("12 days old", self.block(as_if_new=False))
+        self.assertIn("288 hours old", self.block(as_if_new=False))
 
     def test_eval_blocks_them_and_ignores_earlier_blocks(self):
         self.assertEqual(self.block(as_if_new=True), "blocked Mon 10:00")

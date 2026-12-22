@@ -89,6 +89,7 @@ flowchart TD
     T1["Gmail push<br/>(seconds after arrival)"] --> PICK
     T2["Poll<br/>(every 5 min, or 30 min<br/>when push works)"] --> PICK
     T3["Run now button<br/>(reprocesses newest 5)"] --> PICK
+    T4["Process missed emails<br/>(unprocessed since a chosen day)"] --> PICK
 
     PICK["Scheduler picks the user"] --> LIST["Read Gmail's labels<br/>import new top-level ones as rows,<br/>stop the run if Gmail has none"]
     LIST --> FIND["Find new emails<br/>newest 100 inbox ids after connecting,<br/>minus those in ProcessedEmail,<br/>oldest first, at most 10"]
@@ -121,6 +122,14 @@ reminder emails (`ProcessedEmail` status `skipped`, see
 user's label descriptions on the Labels page (new users start from
 [triage/labels.md](../triage/labels.md)).
 
+"Process missed emails since" (dashboard, `User.catch_up_since`) catches up after the
+agent was paused, disconnected or down. It looks at the newest 200 inbox emails since
+the chosen day (at most 30 days back), ignoring `connected_at`, and skips any already in
+`ProcessedEmail`. The scheduler runs it every tick, 10 emails at a time and oldest first,
+until none are left. A run-level error (Google or Anthropic) stops it and shows on the
+dashboard; clicking again continues where it stopped. Old emails get labels and drafts as
+usual, but no calendar block when more than 48 hours old (see below).
+
 `instant` is for the rare super-urgent email: a same-day deadline, a problem happening
 now, or someone blocked until the user answers. Event reminders and one-time or
 sign-in codes are always `not_urgent`; security alerts are judged as usual. How the reply block is placed is shown
@@ -130,8 +139,8 @@ in [Placing a reply block](#placing-a-reply-block).
 
 ```mermaid
 flowchart TD
-    START["block_time(minutes, urgent)"] --> AGE{"Email more than<br/>5 days old?"}
-    AGE -- "yes" --> DONE0["Don't block: too old<br/>(reruns over old mail)"]
+    START["block_time(minutes, urgent)"] --> AGE{"Email more than<br/>48 hours old?"}
+    AGE -- "yes" --> DONE0["Don't block: too old<br/>(catch-up, reruns over old mail)"]
     AGE -- "no" --> EXIST{"Event for this email<br/>already in the calendar?"}
     EXIST -- "yes, still there" --> DONE1["Keep it: already blocked"]
     EXIST -- "yes, user deleted it" --> DONE2["Don't block again"]
@@ -156,9 +165,9 @@ flowchart TD
 work in batches; urgent replies skip the grouping and take the first free time. If
 nothing fits in the next 5 days, the block is skipped and a line is printed to the
 scheduler log. The email is still saved as `ok`, so the dashboard doesn't show it.
-Emails more than 5 days old (`MAX_BLOCK_AGE` in `triage/actions.py`) are never blocked, so
-rerunning the agent over old mail (`make agent N=200`) adds no reply time to the
-calendar. Labels and drafts are still applied as usual.
+Emails more than 48 hours old (`MAX_BLOCK_AGE` in `triage/actions.py`) are never blocked, so
+catching up after downtime, or rerunning the agent over old mail (`make agent N=200`), adds
+no stale reply time to the calendar. Labels and drafts are still applied as usual.
 
 Claude calls per email: one Haiku call for every email; one Sonnet call for the draft
 when a reply is needed; and up to 5 Sonnet calls in the tool loop when a reply or
@@ -218,8 +227,8 @@ Setup steps for Pub/Sub are in [gmail-push.md](gmail-push.md).
 ```mermaid
 flowchart TD
     TICK["Tick"] --> DUE{"5 minutes since<br/>the last poll?"}
-    DUE -- "yes" --> RUNP["Run the agent for users who:<br/>clicked Run now, or<br/>got a push, or<br/>are due a poll"]
-    DUE -- "no" --> RUN["Run the agent for users who:<br/>clicked Run now, or<br/>got a push"]
+    DUE -- "yes" --> RUNP["Run the agent for users who:<br/>clicked Run now, or<br/>are catching up, or<br/>got a push, or<br/>are due a poll"]
+    DUE -- "no" --> RUN["Run the agent for users who:<br/>clicked Run now, or<br/>are catching up, or<br/>got a push"]
     RUNP --> REM["Reconnect reminder for users<br/>whose Google access is 6 days old"]
     REM --> WATCH
     RUN --> WATCH
@@ -230,7 +239,7 @@ flowchart TD
 
 Everything in one tick runs in sequence: one user at a time, one email at a time.
 Only users whose agent is enabled and whose Google connection is `connected` are run
-(Run now works even with the agent switched off).
+(Run now and Process missed emails work even with the agent switched off).
 
 **Reconnect reminder** (`accounts/reminder.py`). While the Google OAuth app is in
 Testing mode, Google expires refresh tokens 7 days after each grant. On day 6, on a
@@ -308,7 +317,8 @@ Reconnecting the **same** account after access expired or was revoked (the
 catches up on emails that arrived in the gap (the newest 100 inbox ids, 10 per run).
 Connecting a **different** account resets it, so that account's existing inbox is left
 alone. Clicking **Disconnect** deletes the connection, so connecting again, even with
-the same account, starts a fresh `connected_at` and emails from the gap are skipped.
+the same account, starts a fresh `connected_at` and emails from the gap are skipped,
+unless the user clicks "Process missed emails" on the dashboard.
 
 The app only stores the **refresh token**, encrypted with Fernet. Each run builds fresh
 credentials from it. If Google refuses the token (expired or revoked), the run catches
@@ -332,6 +342,7 @@ erDiagram
         time work_end
         bool urgent_after_hours "instant blocks outside working hours"
         datetime run_requested_at "set by Run now"
+        datetime catch_up_since "set by Process missed emails"
         bool cleanup_enabled "off: dry run only"
         datetime cleanup_requested_at
     }
@@ -463,7 +474,7 @@ What breaks, what the user sees, what the app does about it, and how to fix it.
 | **Anthropic errors** (rate limit, overload, outage, bad key). | Dashboard shows the error; new emails wait. | LangChain retries twice. Then the run stops without saving the email, so the next run (push or poll) tries it again. | Wait, or check the API key and usage limits (`make check-key`). |
 | **Claude refuses or returns unusable output.** | That email shows as `error` on the dashboard. | Saved as `error`, not retried. The run continues with the next email. | "Run now", or handle the email by hand. |
 | **No labels in Gmail**, or labels renamed so they no longer match their descriptions. | Dashboard error "No labels in Gmail", or emails labelled less well. The Labels tab marks rows "Not in Gmail". | Stops the run, or logs a warning per mismatch. A label renamed in Gmail keeps its id, so it is not imported again; it shows under "In Gmail but not described". | "Create in Gmail" on the Labels tab (or `make labels`), or rename the row to match Gmail. |
-| **More than 100 new emails between two runs.** | The oldest ones are never handled. | Only the newest 100 inbox ids are checked (`LOOKBACK`). | Rare with push. Raise `LOOKBACK` or switch to `history.list` ([choice 6](#choices-and-trade-offs)). |
+| **More than 100 new emails between two runs.** | The oldest ones are never handled. | Only the newest 100 inbox ids are checked (`LOOKBACK`). | "Process missed emails" on the dashboard (up to 200). Rare with push. Raise `LOOKBACK` or switch to `history.list` ([choice 6](#choices-and-trade-offs)). |
 | **Volume missing or not mounted.** | Every deploy wipes all accounts and connections. | SQLite falls back to the container's own disk. | Mount a volume at `/data` ([deploy-railway.md](deploy-railway.md)). |
 | **`TOKEN_KEY` changed or lost.** | Everyone has to reconnect Google. | Stored refresh tokens can no longer be decrypted. **Known gap:** the decrypt happens outside the run's error handling, so the scheduler crashes and the container restarts in a loop until the connections are removed. | Keep `TOKEN_KEY` safe. If it changed, delete the `GoogleConnection` rows (admin) and reconnect. |
 | **Webhook secret leaked.** | Nothing visible. | Anyone with it can trigger extra runs; they find nothing new and stop. It can't read or change mail. | Rotate `GMAIL_PUSH_TOKEN` and update the subscription's endpoint. |

@@ -25,10 +25,11 @@ def _log(message: str) -> None:
 # Most of the user's labels one email can hold, sub-labels included.
 MAX_LABELS = 3
 
-# Emails older than this never get a calendar block, so rerunning the agent over
-# old mail (make agent N=200, or a rerun from the dashboard) adds no reply time.
-# Labels and drafts still apply.
-MAX_BLOCK_AGE = timedelta(days=5)
+# Emails older than this never get a calendar block, so catching up after downtime
+# ("Process missed emails" on the dashboard, or the poll working through a backlog)
+# or rerunning the agent over old mail (make agent N=200) adds no stale reply time.
+# Labels and drafts still apply. SHY-15 picked 48 hours.
+MAX_BLOCK_AGE = timedelta(hours=48)
 
 
 def apply_label(message_id: str, label_name: str, sublabel: str | None = None) -> str:
@@ -90,7 +91,7 @@ def block_time(message_id: str, title: str, minutes: int, notes: str, urgent: bo
     starts 5 to 10 minutes after a meeting, never right before one. Not urgent:
     right next to existing email time when possible, else the next free slot.
     Urgent: the first free time, within the hour unless meetings are in the way.
-    Emails more than 5 days old are never blocked.
+    Emails more than 48 hours old are never blocked.
 
     Args:
         message_id: Gmail id of the email the time is for; the event links to it.
@@ -103,8 +104,9 @@ def block_time(message_id: str, title: str, minutes: int, notes: str, urgent: bo
     as_if_new = run_context.current().as_if_new
     age = datetime.now(timezone.utc) - gmail.received_at(message_id)
     if age > MAX_BLOCK_AGE and not as_if_new:
-        print(f"[action] not blocked, email is {age.days} days old: {title}")
-        return f"not blocked: the email is {age.days} days old, older than {MAX_BLOCK_AGE.days} days"
+        hours, limit = int(age.total_seconds() // 3600), int(MAX_BLOCK_AGE.total_seconds() // 3600)
+        print(f"[action] not blocked, email is {hours} hours old: {title}")
+        return f"not blocked: the email is {hours} hours old, older than {limit} hours"
     # Treating the email as new ignores blocks from earlier live runs, not this run's own.
     if existing := gcal.find_event_for_message(message_id, real=not as_if_new):
         if existing["status"] == "cancelled":
