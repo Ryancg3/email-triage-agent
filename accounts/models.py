@@ -34,6 +34,9 @@ class User(AbstractUser):
     # On: super-urgent ("instant") emails get reply time even outside working hours.
     urgent_after_hours = models.BooleanField(default=False)
     run_requested_at = models.DateTimeField(null=True, blank=True)
+    # "Process missed emails since": set from the dashboard, cleared by the scheduler
+    # once every inbox email since then is processed (see accounts/runner.py).
+    catch_up_since = models.DateTimeField(null=True, blank=True)
     # Off: sub-label cleanup only reports what it would delete.
     cleanup_enabled = models.BooleanField(default=False)
     cleanup_requested_at = models.DateTimeField(null=True, blank=True)

@@ -17,6 +17,7 @@ class Command(BaseCommand):
         "Run the agent for every enabled user every 5 minutes, and on 'Run now' "
         "(which reprocesses the user's newest emails). With Gmail push set up, run it "
         "seconds after an email arrives, and poll those users only every 30 minutes. "
+        "While a user catches up on missed emails, run them every few seconds, a batch at a time. "
         "Run sub-label cleanup once a month, and on 'Clean up sub-labels'. Remind "
         "users to reconnect Google a day before Google signs the agent out."
     )
@@ -35,9 +36,9 @@ class Command(BaseCommand):
             time.sleep(POLL_SECONDS)
 
     def run_agents(self, poll: bool):
-        """Run users who clicked "Run now" or got a Gmail push, and with poll, the
-        enabled users due for a poll."""
-        requested = Q(run_requested_at__isnull=False) | Q(
+        """Run users who clicked "Run now", are catching up on missed emails or got
+        a Gmail push, and with poll, the enabled users due for a poll."""
+        requested = Q(run_requested_at__isnull=False) | Q(catch_up_since__isnull=False) | Q(
             agent_enabled=True, google__push_received_at__isnull=False
         )
         if poll:

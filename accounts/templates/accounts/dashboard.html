@@ -156,6 +156,31 @@
         <section class="card">
           <div class="card-header">
             <div>
+              <h2 class="card-title">Missed emails</h2>
+              <p class="card-subtitle">Catch up after the agent was paused, disconnected or down.</p>
+            </div>
+          </div>
+          <div class="card-body">
+            {% if user.catch_up_since %}
+              <p class="small"><strong>Catching up on emails since {{ user.catch_up_since|date:"M j" }}.</strong> 10 at a time; reload to see progress.</p>
+            {% else %}
+              <form method="post" action="{% url 'catch_up' %}">
+                {% csrf_token %}
+                <div class="field">
+                  <label for="catch-up-since">Process missed emails since</label>
+                  <input type="date" id="catch-up-since" name="since" value="{{ catch_up.suggested|date:'Y-m-d' }}"
+                         min="{{ catch_up.min|date:'Y-m-d' }}" max="{{ catch_up.max|date:'Y-m-d' }}" required>
+                  <p class="field-help">Unhandled inbox emails since then get labels and drafts. Reply time goes in the calendar only for emails from the last 48 hours.</p>
+                </div>
+                <button class="btn btn-secondary btn-block" {% if connection.status != "connected" %}disabled{% endif %}>Process missed emails</button>
+              </form>
+            {% endif %}
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <div>
               <h2 class="card-title">Sub-label cleanup</h2>
               <p class="card-subtitle">Remove finished sub-labels or preview what would change.</p>
             </div>

@@ -9,7 +9,7 @@ as drafts, never sent.
 
 ```mermaid
 flowchart TD
-    T["Trigger<br/>Gmail push, a poll, Run now, or the CLI"] --> F["Pick the emails<br/>push or poll: new ones, at most 10<br/>Run now: newest 5; CLI: newest N"]
+    T["Trigger<br/>Gmail push, a poll, Run now,<br/>Process missed emails, or the CLI"] --> F["Pick the emails<br/>push or poll: new ones, at most 10<br/>Run now: newest 5; CLI: newest N<br/>missed: unprocessed since a day, 10 a run"]
     F --> C["Classify (Claude Haiku)<br/>labels, urgency, minutes, needs reply"]
     C --> R["Required actions (code)<br/>apply labels, block reply time for<br/>schedule_time and instant"]
     R --> D{"needs a reply?"}
@@ -20,7 +20,9 @@ flowchart TD
 ```
 
 1. **Trigger.** The web scheduler runs every 5 minutes for each enabled user, and
-   when someone clicks "Run now". With [Gmail push](docs/gmail-push.md) set up, it
+   when someone clicks "Run now". After downtime, "Process missed emails since" on the
+   dashboard works through the gap 10 emails at a time; emails more than 48 hours old get
+   labels and drafts but no calendar block. With [Gmail push](docs/gmail-push.md) set up, it
    runs within seconds of an email arriving instead, and polls only as a fallback. The CLI processes the newest N emails of the
    `token.json` account.
 2. **Classify** (Claude Haiku). Picks 0 to 3 labels from your Gmail labels, using the
